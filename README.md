@@ -1,1 +1,1 @@
-# dgicam-batch
+# digicam-batch
