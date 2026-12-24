@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>Digicam Batch Offline</title>
+  <!-- Librerías ligeras desde CDN (si lo abrís 1 vez con internet o las embebés, queda cacheado;
+       abajo incluyo fallback nativo por si estás 100% sin red desde el primer segundo) -->
+  <style>
+    :root {
+      --bg: #0f1115;
+      --card: #181b22;
+      --border: #2a2f3a;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #facc15;
+      --ok: #4ade80;
+      --warn: #fb923c;
+    }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
+    body {
+      margin: 0; padding: 16px; background: var(--bg); color: var(--text);
+      display: flex; justify-content: center;
+    }
+    .app { width: 100%; max-width: 540px; display: flex; flex-direction: column; gap: 14px; }
+    h1 { font-size: 1.25rem; margin: 4px 0; display: flex; align-items: center; gap: 8px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 10px;
+    }
+    label.btn-file {
+      display: block; text-align: center; padding: 12px; border-radius: 10px;
+      background: #232834; border: 1px dashed #475569; color: var(--text);
+      font-weight: 600; cursor: pointer;
+    }
+    input[type="file"] { display: none; }
+    .status-pill { font-size: 0.85rem; color: var(--muted); }
+    button#runBtn {
+      background: var(--accent); color: #111; border: none; border-radius: 12px;
+      padding: 14px; font-size: 1rem; font-weight: 700; cursor: pointer;
+    }
+    button#runBtn:disabled { opacity: 0.4; cursor: not-allowed; }
+    .progress-wrap { background: #232834; border-radius: 8px; height: 10px; overflow: hidden; }
+    .progress-bar { background: var(--accent); height: 100%; width: 0%; transition: width 0.2s; }
+    .log {
+      background: #0b0d10; border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px; height: 240px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 0.78rem; line-height: 1.45; white-space: pre-wrap;
+    }
+    .ok { color: var(--ok); }
+    .warn { color: var(--warn); }
+    .hint { font-size: 0.8rem; color: var(--muted); line-height: 1.4; }
+  </style>
+</head>
+<body>
+<div class="app">
+  <h1>📷 Digicam Batch (Offline)</h1>
+
+  <div class="card">
+    <div>
+      <strong>1. Filtro HALD (filter.png)</strong>
+      <p class="hint">Elegí tu imagen HALD editada en Lightroom. Se guarda en memoria del navegador para próximos usos.</p>
+      <label class="btn-file" for="haldInput">Seleccionar filter.png</label>
+      <input type="file" id="haldInput" accept="image/png,image/jpeg" />
+      <div class="status-pill" id="haldStatus">Sin filtro cargado</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div>
+      <strong>2. Fotos y videos de la cámara</strong>
+      <p class="hint">Entrá a la carpeta de la SD/cámara en Archivos, tocá los tres puntitos → <em>Seleccionar todo</em> → <em>Abrir</em>.</p>
+      <label class="btn-file" for="filesInput">Seleccionar lote (fotos y videos)</label>
+      <input type="file" id="filesInput" multiple accept="image/*,video/mp4,video/mpeg,.mpg,.mpeg,.jpg,.jpeg,.png" />
+      <div class="status-pill" id="filesStatus">0 archivos seleccionados</div>
+    </div>
+  </div>
+
+  <button id="runBtn" disabled>Procesar y generar output_folder.zip</button>
+
+  <div class="card">
+    <div class="progress-wrap"><div class="progress-bar" id="progressBar"></div></div>
+    <div class="status-pill" id="progressText">Esperando archivos...</div>
+    <div class="log" id="logBox"></div>
+  </div>
+</div>
+
+<script>
+/**
+ * ============================================================================
+ * 1. EMPAQUETADOR ZIP NATIVO SIN DEPENDENCIAS (STORE / SIN COMPRESIÓN)
+ *    Mucho más rápido en iPhone, no gasta RAM comprimiendo JPEGs/MP4 ya comprimidos
+ *    y funciona 100% offline sin internet ni CDNs.
+ * ============================================================================
+ */
+class SimpleZip {
+  constructor() {
+    this.files = [];
+  }
+  addFile(path, uint8Array, mtimeDate = new Date()) {
+    this.files.push({ path, data: uint8Array, date: mtimeDate });
+  }
+  static crc32(buf) {
+    if (!SimpleZip.table) {
+      const t = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        t[i] = c;
+      }
+      SimpleZip.table = t;
+    }
+    let crc = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) {
+      crc = SimpleZip.table[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+  static dosDateTime(d) {
+    const year = Math.max(1980, d.getFullYear());
+    const dosTime = ((d.getHours() & 0x1f) << 11) | ((d.getMinutes() & 0x3f) << 5) | ((Math.floor(d.getSeconds() / 2)) & 0x1f);
+    const dosDate = (((year - 1980) & 0x7f) << 9) | (((d.getMonth() + 1) & 0x0f) << 5) | (d.getDate() & 0x1f);
+    return { dosTime, dosDate };
+  }
+  buildBlob() {
+    const encoder = new TextEncoder();
+    const parts = [];
+    const centralDir = [];
+    let offset = 0;
+
+    for (const f of this.files) {
+      const nameBytes = encoder.encode(f.path);
+      const crc = SimpleZip.crc32(f.data);
+      const size = f.data.length;
+      const { dosTime, dosDate } = SimpleZip.dosDateTime(f.date);
+
+      // Local file header (30 bytes + name)
+      const localHeader = new Uint8Array(30 + nameBytes.length);
+      const lv = new DataView(localHeader.buffer);
+      lv.setUint32(0, 0x04034b50, true);
+      lv.setUint16(4, 20, true);
+      lv.setUint16(6, 0x0800, true); // UTF-8
+      lv.setUint16(8, 0, true);      // STORE (no compression)
+      lv.setUint16(10, dosTime, true);
+      lv.setUint16(12, dosDate, true);
+      lv.setUint32(14, crc, true);
+      lv.setUint32(18, size, true);
+      lv.setUint32(22, size, true);
+      lv.setUint16(26, nameBytes.length, true);
+      lv.setUint16(28, 0, true);
+      localHeader.set(nameBytes, 30);
+
+      parts.push(localHeader, f.data);
+
+      // Central directory header (46 bytes + name)
+      const cdHeader = new Uint8Array(46 + nameBytes.length);
+      const cv = new DataView(cdHeader.buffer);
+      cv.setUint32(0, 0x02014b50, true);
+      cv.setUint16(4, 20, true);
+      cv.setUint16(6, 20, true);
+      cv.setUint16(8, 0x0800, true);
+      cv.setUint16(10, 0, true);
+      cv.setUint16(12, dosTime, true);
+      cv.setUint16(14, dosDate, true);
+      cv.setUint32(16, crc, true);
+      cv.setUint32(20, size, true);
+      cv.setUint32(24, size, true);
+      cv.setUint16(28, nameBytes.length, true);
+      cv.setUint16(30, 0, true);
+      cv.setUint16(32, 0, true);
+      cv.setUint16(34, 0, true);
+      cv.setUint16(36, 0, true);
+      cv.setUint32(38, 0, true);
+      cv.setUint32(42, offset, true);
+      cdHeader.set(nameBytes, 46);
+
+      centralDir.push(cdHeader);
+      offset += localHeader.length + size;
+    }
+
+    let cdSize = 0;
+    for (const c of centralDir) {
+      parts.push(c);
+      cdSize += c.length;
+    }
+
+    const eocd = new Uint8Array(22);
+    const ev = new DataView(eocd.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(4, 0, true);
+    ev.setUint16(6, 0, true);
+    ev.setUint16(8, this.files.length, true);
+    ev.setUint16(10, this.files.length, true);
+    ev.setUint32(12, cdSize, true);
+    ev.setUint32(16, offset, true);
+    ev.setUint16(20, 0, true);
+    parts.push(eocd);
+
+    return new Blob(parts, { type: "application/zip" });
+  }
+}
+
+/**
+ * ============================================================================
+ * 2. LECTOR EXIF NATIVO (SIN LIBRERÍAS EXTERNAS) PARA DateTimeOriginal / DateTime
+ * ============================================================================
+ */
+function extractExifDateFromBuffer(arrayBuffer) {
+  const view = new DataView(arrayBuffer);
+  if (view.byteLength < 4 || view.getUint16(0, false) !== 0xFFD8) return null;
+
+  let offset = 2;
+  while (offset + 4 < view.byteLength) {
+    const marker = view.getUint16(offset, false);
+    offset += 2;
+    if (marker === 0xFFE1) { // APP1 (EXIF)
+      const length = view.getUint16(offset, false);
+      if (offset + 8 > view.byteLength) return null;
+      // Check "Exif\0\0"
+      if (view.getUint32(offset + 2, false) === 0x45786966 && view.getUint16(offset + 6, false) === 0x0000) {
+        const tiffStart = offset + 8;
+        const endian = view.getUint16(tiffStart, false);
+        const little = endian === 0x4949;
+        if (!little && endian !== 0x4D4D) return null;
+
+        const firstIFD = view.getUint32(tiffStart + 4, little);
+        const dateStr = readIFDForDate(view, tiffStart, tiffStart + firstIFD, little);
+        if (dateStr) return formatExifToDDMMYYYY(dateStr);
+      }
+      offset += length;
+    } else if ((marker & 0xFF00) !== 0xFF00) {
+      break;
+    } else {
+      if (offset + 2 > view.byteLength) break;
+      offset += view.getUint16(offset, false);
+    }
+  }
+  return null;
+}
+
+function readIFDForDate(view, tiffStart, ifdOffset, little) {
+  if (ifdOffset + 2 > view.byteLength) return null;
+  const entries = view.getUint16(ifdOffset, little);
+  let dateTime0 = null;
+  let exifIFDPtr = null;
+
+  for (let i = 0; i < entries; i++) {
+    const entryOffset = ifdOffset + 2 + i * 12;
+    if (entryOffset + 12 > view.byteLength) break;
+    const tag = view.getUint16(entryOffset, little);
+    const count = view.getUint32(entryOffset + 4, little);
+    const valOffset = entryOffset + 8;
+
+    if (tag === 0x8769) { // ExifIFDPointer
+      exifIFDPtr = view.getUint32(valOffset, little);
+    } else if (tag === 0x0132 || tag === 0x9003) { // DateTime o DateTimeOriginal
+      const strPtr = count > 4 ? tiffStart + view.getUint32(valOffset, little) : valOffset;
+      const str = readAscii(view, strPtr, count);
+      if (tag === 0x9003 && str) return str;
+      if (str) dateTime0 = str;
+    }
+  }
+
+  if (exifIFDPtr !== null) {
+    const subDate = readIFDForDate(view, tiffStart, tiffStart + exifIFDPtr, little);
+    if (subDate) return subDate;
+  }
+  return dateTime0;
+}
+
+function readAscii(view, start, len) {
+  if (start + len > view.byteLength) return null;
+  let s = "";
+  for (let i = 0; i < len; i++) {
+    const c = view.getUint8(start + i);
+    if (c === 0) break;
+    s += String.fromCharCode(c);
+  }
+  return s.trim();
+}
+
+function formatExifToDDMMYYYY(raw) {
+  const m = raw.match(/^(\d{4}):(\d{2}):(\d{2})/);
+  if (!m) return null;
+  return `${m[3]}/${m[2]}/${m[1]}`;
+}
+
+/**
+ * ============================================================================
+ * 3. MOTOR HALD CLUT CON INTERPOLACIÓN TRILINEAL (IDÉNTICO A pillow-lut)
+ * ============================================================================
+ */
+let haldLut = null; // { size, data: Uint8ClampedArray }
+
+async function loadHaldFromImageSource(blobOrDataUrl) {
+  const img = await decodeImageSafe(blobOrDataUrl);
+  const w = img.width;
+  const h = img.height;
+  const totalPixels = w * h;
+  const cubeSize = Math.round(Math.cbrt(totalPixels));
+  if (cubeSize * cubeSize * cubeSize !== totalPixels) {
+    throw new Error(`La imagen HALD (${w}x${h}) no tiene dimensiones cúbicas válidas.`);
+  }
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d");
+  ctx.drawImage(img, 0, 0);
+  const imgData = ctx.getImageData(0, 0, w, h).data;
+  haldLut = { size: cubeSize, data: imgData };
+}
+
+function applyHaldToImageData(imageData, lut) {
+  const data = imageData.data;
+  const table = lut.data;
+  const N = lut.size;
+  const maxIdx = N - 1;
+  const scale = maxIdx / 255.0;
+  const N2 = N * N;
+
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i] * scale;
+    const g = data[i + 1] * scale;
+    const b = data[i + 2] * scale;
+
+    const r0 = r | 0, g0 = g | 0, b0 = b | 0;
+    const r1 = r0 < maxIdx ? r0 + 1 : maxIdx;
+    const g1 = g0 < maxIdx ? g0 + 1 : maxIdx;
+    const b1 = b0 < maxIdx ? b0 + 1 : maxIdx;
+
+    const dr = r - r0, dg = g - g0, db = b - b0;
+    const idr = 1 - dr, idg = 1 - dg, idb = 1 - db;
+
+    // Índice en HALD: idx = (b * N * N + g * N + r) * 4
+    const i000 = (b0 * N2 + g0 * N + r0) << 2;
+    const i100 = (b0 * N2 + g0 * N + r1) << 2;
+    const i010 = (b0 * N2 + g1 * N + r0) << 2;
+    const i110 = (b0 * N2 + g1 * N + r1) << 2;
+    const i001 = (b1 * N2 + g0 * N + r0) << 2;
+    const i101 = (b1 * N2 + g0 * N + r1) << 2;
+    const i011 = (b1 * N2 + g1 * N + r0) << 2;
+    const i111 = (b1 * N2 + g1 * N + r1) << 2;
+
+    const w000 = idr * idg * idb;
+    const w100 = dr  * idg * idb;
+    const w010 = idr * dg  * idb;
+    const w110 = dr  * dg  * idb;
+    const w001 = idr * idg * db;
+    const w101 = dr  * idg * db;
+    const w011 = idr * dg  * db;
+    const w111 = dr  * dg  * db;
+
+    data[i] =
+      table[i000] * w000 + table[i100] * w100 + table[i010] * w010 + table[i110] * w110 +
+      table[i001] * w001 + table[i101] * w101 + table[i011] * w011 + table[i111] * w111;
+
+    data[i + 1] =
+      table[i000 + 1] * w000 + table[i100 + 1] * w100 + table[i010 + 1] * w010 + table[i110 + 1] * w110 +
+      table[i001 + 1] * w001 + table[i101 + 1] * w101 + table[i011 + 1] * w011 + table[i111 + 1] * w111;
+
+    data[i + 2] =
+      table[i000 + 2] * w000 + table[i100 + 2] * w100 + table[i010 + 2] * w010 + table[i110 + 2] * w110 +
+      table[i001 + 2] * w001 + table[i101 + 2] * w101 + table[i011 + 2] * w011 + table[i111 + 2] * w111;
+  }
+}
+
+function decodeImageSafe(blobOrUrl) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = typeof blobOrUrl === "string" ? blobOrUrl : URL.createObjectURL(blobOrUrl);
+    img.onload = () => {
+      if (typeof blobOrUrl !== "string") URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = (e) => {
+      if (typeof blobOrUrl !== "string") URL.revokeObjectURL(url);
+      reject(e);
+    };
+    img.src = url;
+  });
+}
+
+function drawTimestamp(ctx, width, height, timestamp) {
+  if (!timestamp) return;
+  const fontSize = Math.max(20, Math.round(height * 0.04));
+  const marginX = Math.max(10, Math.round(width * 0.05));
+  const marginY = Math.max(10, Math.round(height * 0.10));
+
+  ctx.save();
+  ctx.font = `bold ${fontSize}px Arial, Helvetica, sans-serif`;
+  ctx.fillStyle = "#FFFF00";
+  ctx.textBaseline = "bottom";
+  ctx.textAlign = "right";
+  ctx.fillText(timestamp, width - marginX, height - marginY);
+  ctx.restore();
+}
+
+function canvasToJpegUint8(canvas, quality = 0.95) {
+  return new Promise((resolve) => {
+    canvas.toBlob(async (blob) => {
+      const buf = await blob.arrayBuffer();
+      resolve(new Uint8Array(buf));
+    }, "image/jpeg", quality);
+  });
+}
+
+/**
+ * ============================================================================
+ * 4. UI Y FLUJO PRINCIPAL
+ * ============================================================================
+ */
+const haldInput = document.getElementById("haldInput");
+const filesInput = document.getElementById("filesInput");
+const haldStatus = document.getElementById("haldStatus");
+const filesStatus = document.getElementById("filesStatus");
+const runBtn = document.getElementById("runBtn");
+const progressBar = document.getElementById("progressBar");
+const progressText = document.getElementById("progressText");
+const logBox = document.getElementById("logBox");
+
+let selectedFiles = [];
+
+function log(msg, cls = "") {
+  const line = document.createElement("div");
+  if (cls) line.className = cls;
+  line.textContent = msg;
+  logBox.appendChild(line);
+  logBox.scrollTop = logBox.scrollHeight;
+}
+
+// Restaurar HALD desde localStorage si ya se cargó antes
+(async () => {
+  const saved = localStorage.getItem("digicam_hald_b64");
+  if (saved) {
+    try {
+      await loadHaldFromImageSource(saved);
+      haldStatus.textContent = `✓ Filtro guardado en navegador listo (cubo ${haldLut.size}³)`;
+      haldStatus.className = "status-pill ok";
+    } catch (_) {}
+  }
+})();
+
+haldInput.addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    await loadHaldFromImageSource(file);
+    haldStatus.textContent = `✓ Cargado: ${file.name} (cubo ${haldLut.size}³)`;
+    haldStatus.className = "status-pill ok";
+
+    // Guardar en localStorage para no tener que cargarlo cada vez en el viaje
+    const reader = new FileReader();
+    reader.onload = () => {
+      try { localStorage.setItem("digicam_hald_b64", reader.result); } catch (_) {}
+    };
+    reader.readAsDataURL(file);
+  } catch (err) {
+    haldStatus.textContent = `✗ Error: ${err.message}`;
+    haldStatus.className = "status-pill warn";
+  }
+});
+
+filesInput.addEventListener("change", (e) => {
+  selectedFiles = Array.from(e.target.files || []).sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" })
+  );
+  filesStatus.textContent = `${selectedFiles.length} archivos listos (ordenados por nombre)`;
+  runBtn.disabled = selectedFiles.length === 0;
+});
+
+runBtn.addEventListener("click", async () => {
+  if (!selectedFiles.length) return;
+  runBtn.disabled = true;
+  logBox.innerHTML = "";
+
+  if (!haldLut) {
+    log("⚠️ Aviso: No cargaste filter.png. La carpeta 'filter/' saldrá solo con timestamp.", "warn");
+  }
+
+  const zip = new SimpleZip();
+  let lastValidTimestamp = null;
+
+  // Reutilizamos 1 solo canvas para no saturar la RAM del iPhone 15
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+  for (let i = 0; i < selectedFiles.length; i++) {
+    const file = selectedFiles[i];
+    const name = file.name;
+    const lower = name.toLowerCase();
+    const mtime = new Date(file.lastModified || Date.now());
+
+    const pct = Math.round(((i + 1) / selectedFiles.length) * 100);
+    progressBar.style.width = `${pct}%`;
+    progressText.textContent = `Procesando ${i + 1}/${selectedFiles.length}: ${name}`;
+
+    // Ceder un frame al navegador para que Safari no congele la UI ni mate la pestaña
+    await new Promise((r) => setTimeout(r, 15));
+
+    if (/\.(jpg|jpeg|png|webp|bmp)$/.test(lower)) {
+      const arrayBuf = await file.arrayBuffer();
+      const ownTs = extractExifDateFromBuffer(arrayBuf);
+      const tsToUse = ownTs || lastValidTimestamp;
+
+      try {
+        // Safari/WebKit decodifica JPEGs truncados dibujando la parte válida + franja gris
+        const img = await decodeImageSafe(file);
+        canvas.width = img.width;
+        canvas.height = img.height;
+
+        // 1. Versión NO FILTER + Timestamp
+        ctx.drawImage(img, 0, 0);
+        drawTimestamp(ctx, canvas.width, canvas.height, tsToUse);
+        const noFilterBytes = await canvasToJpegUint8(canvas, 0.95);
+        zip.addFile(`output_folder/no filter/${name}`, noFilterBytes, mtime);
+
+        // 2. Versión FILTER + Timestamp
+        ctx.drawImage(img, 0, 0);
+        if (haldLut) {
+          const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          applyHaldToImageData(imgData, haldLut);
+          ctx.putImageData(imgData, 0, 0);
+        }
+        drawTimestamp(ctx, canvas.width, canvas.height, tsToUse);
+        const filterBytes = await canvasToJpegUint8(canvas, 0.95);
+        zip.addFile(`output_folder/filter/${name}`, filterBytes, mtime);
+
+        const fechaInfo = ownTs ? `fecha ${ownTs}` : (tsToUse ? `fecha previa ${tsToUse}` : "sin fecha");
+        log(`✓ ${name} (${fechaInfo})`, "ok");
+      } catch (err) {
+        // Red de seguridad: si está tan dañada que ni Safari la abre, va cruda a ambas carpetas
+        const rawBytes = new Uint8Array(arrayBuf);
+        zip.addFile(`output_folder/no filter/${name}`, rawBytes, mtime);
+        zip.addFile(`output_folder/filter/${name}`, rawBytes, mtime);
+        log(`⚠️ ${name} corrupta -> copiada cruda a ambas carpetas`, "warn");
+      }
+
+      if (ownTs) lastValidTimestamp = ownTs;
+
+    } else if (lower.endsWith(".mp4")) {
+      const rawBytes = new Uint8Array(await file.arrayBuffer());
+      zip.addFile(`output_folder/no filter/${name}`, rawBytes, mtime);
+      zip.addFile(`output_folder/filter/${name}`, rawBytes, mtime);
+      log(`✓ Video MP4 copiado a ambas carpetas: ${name}`, "ok");
+
+    } else if (lower.endsWith(".mpg") || lower.endsWith(".mpeg")) {
+      const rawBytes = new Uint8Array(await file.arrayBuffer());
+      zip.addFile(`output_folder/mpg_raw/${name}`, rawBytes, mtime);
+      log(`⚠️ ${name} guardado en mpg_raw/ (convertir con ffmpeg en PC)`, "warn");
+
+    } else {
+      log(`ℹ️ Omitido: ${name}`);
+    }
+  }
+
+  progressText.textContent = "Empaquetando output_folder.zip...";
+  await new Promise((r) => setTimeout(r, 30));
+
+  const zipBlob = zip.buildBlob();
+  const zipUrl = URL.createObjectURL(zipBlob);
+  const a = document.createElement("a");
+  a.href = zipUrl;
+  a.download = "output_folder.zip";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+
+  progressText.textContent = "¡Listo! Descargado output_folder.zip";
+  log("\n✅ Proceso terminado. Descomprimí output_folder.zip en Archivos.", "ok");
+  runBtn.disabled = false;
+});
+</script>
+</body>
+</html>
