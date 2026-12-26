@@ -76,6 +76,62 @@
       margin-top: 12px;
       font-size: 0.9rem;
     }
+    .stamp-controls {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+    .slider-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.86rem;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .slider-value {
+      color: var(--text);
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+    input[type="range"] {
+      width: 100%;
+      accent-color: #f7e200;
+      cursor: pointer;
+    }
+    .preview-box {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      margin-top: 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: linear-gradient(160deg, #1b2230 0%, #2b313d 55%, #161920 100%);
+      overflow: hidden;
+    }
+    .preview-label {
+      position: absolute;
+      top: 10px;
+      left: 12px;
+      font-size: 0.74rem;
+      color: rgba(230, 233, 239, 0.55);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      pointer-events: none;
+    }
+    .preview-stamp {
+      position: absolute;
+      right: 3.8%;
+      bottom: 4.5%;
+      font-family: Arial, Helvetica, sans-serif;
+      font-weight: 500;
+      letter-spacing: 0.04em;
+      color: #f7e200;
+      text-shadow: 0 0 3px rgba(0, 0, 0, 0.9), 1px 1px 2px rgba(0, 0, 0, 0.95);
+      line-height: 1;
+      pointer-events: none;
+      white-space: nowrap;
+    }
     button {
       width: 100%;
       padding: 13px 16px;
@@ -176,8 +232,28 @@
 
       <label class="checkbox-row">
         <input id="stampToggle" type="checkbox" checked />
-        <span>Estampar fecha retro en la esquina inferior derecha</span>
+        <span>Estampar fecha estilo digicam (<code>DD/MM/YYYY</code>)</span>
       </label>
+
+      <div id="stampControls" class="stamp-controls">
+        <div class="slider-header">
+          <label for="stampSizeSlider" style="margin:0;">Tamaño de la fecha (% del alto)</label>
+          <span id="stampSizeValue" class="slider-value">3.4%</span>
+        </div>
+        <input
+          id="stampSizeSlider"
+          type="range"
+          min="1.5"
+          max="6.0"
+          step="0.1"
+          value="3.4"
+        />
+
+        <div class="preview-box" id="previewBox" aria-label="Vista previa de fecha">
+          <div class="preview-label">Vista previa (4:3)</div>
+          <div class="preview-stamp" id="previewStamp">13/12/2026</div>
+        </div>
+      </div>
     </div>
 
     <div class="card">
@@ -196,11 +272,37 @@
     const filesInput = document.getElementById("filesInput");
     const batchInfo = document.getElementById("batchInfo");
     const stampToggle = document.getElementById("stampToggle");
+    const stampControls = document.getElementById("stampControls");
+    const stampSizeSlider = document.getElementById("stampSizeSlider");
+    const stampSizeValue = document.getElementById("stampSizeValue");
+    const previewBox = document.getElementById("previewBox");
+    const previewStamp = document.getElementById("previewStamp");
     const runBtn = document.getElementById("runBtn");
     const progressBar = document.getElementById("progressBar");
     const logEl = document.getElementById("log");
 
     let haldData = null;
+
+    function getStampPercent() {
+      return parseFloat(stampSizeSlider.value) || 3.4;
+    }
+
+    function updateStampPreview() {
+      const pct = getStampPercent();
+      stampSizeValue.textContent = `${pct.toFixed(1)}%`;
+      stampControls.style.opacity = stampToggle.checked ? "1" : "0.45";
+      stampSizeSlider.disabled = !stampToggle.checked;
+
+      const boxHeight = previewBox.clientHeight || 240;
+      const px = Math.max(10, Math.round(boxHeight * (pct / 100)));
+      previewStamp.style.fontSize = `${px}px`;
+      previewStamp.style.display = stampToggle.checked ? "block" : "none";
+    }
+
+    stampToggle.addEventListener("change", updateStampPreview);
+    stampSizeSlider.addEventListener("input", updateStampPreview);
+    window.addEventListener("resize", updateStampPreview);
+    updateStampPreview();
 
     function log(msg) {
       logEl.textContent += "\n" + msg;
@@ -234,9 +336,7 @@
             draw: (ctx) => ctx.drawImage(bitmap, 0, 0),
             close: () => { if (typeof bitmap.close === "function") bitmap.close(); }
           };
-        } catch (_) {
-          // Fallback a HTMLImageElement
-        }
+        } catch (_) {}
       }
 
       return new Promise((resolve, reject) => {
@@ -383,7 +483,7 @@
                 );
                 const match = rawText.match(/(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})/);
                 if (match) {
-                  return `'${match[1].slice(2)} ${match[2]} ${match[3]}`;
+                  return `${match[3]}/${match[2]}/${match[1]}`;
                 }
               }
               break;
@@ -395,21 +495,27 @@
       } catch (_) {}
 
       const d = new Date(file.lastModified || Date.now());
-      return `'${String(d.getFullYear()).slice(2)} ${String(d.getMonth() + 1).padStart(2, "0")} ${String(d.getDate()).padStart(2, "0")}`;
+      const dd = String(d.getDate()).padStart(2, "0");
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const yyyy = String(d.getFullYear());
+      return `${dd}/${mm}/${yyyy}`;
     }
 
-    function drawRetroTimestamp(ctx, width, height, text) {
-      const fontSize = Math.max(18, Math.round(height * 0.032));
+    function drawDigicamTimestamp(ctx, width, height, text, heightPct) {
+      const fontSize = Math.max(14, Math.round(height * (heightPct / 100)));
       ctx.save();
-      ctx.font = `bold ${fontSize}px "Courier New", monospace`;
+      ctx.font = `500 ${fontSize}px Arial, Helvetica, sans-serif`;
       ctx.textAlign = "right";
       ctx.textBaseline = "bottom";
 
-      const padX = Math.round(width * 0.035);
-      const padY = Math.round(height * 0.032);
-      ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
-      ctx.shadowBlur = Math.max(3, Math.round(fontSize * 0.18));
-      ctx.fillStyle = "#ff8c24";
+      const padX = Math.round(width * 0.038);
+      const padY = Math.round(height * 0.045);
+
+      ctx.shadowColor = "rgba(0, 0, 0, 0.92)";
+      ctx.shadowBlur = Math.max(2, Math.round(fontSize * 0.14));
+      ctx.shadowOffsetX = Math.max(1, Math.round(fontSize * 0.04));
+      ctx.shadowOffsetY = Math.max(1, Math.round(fontSize * 0.04));
+      ctx.fillStyle = "#f7e200";
       ctx.fillText(text, width - padX, height - padY);
       ctx.restore();
     }
@@ -509,13 +615,15 @@
       const folderName = sanitizeFolderName(folderInput.value);
       const zipName = `${folderName}.zip`;
       const addStamp = stampToggle.checked;
+      const stampPct = getStampPercent();
 
       runBtn.disabled = true;
       lutInput.disabled = true;
       filesInput.disabled = true;
       folderInput.disabled = true;
+      stampSizeSlider.disabled = true;
       progressBar.style.width = "0%";
-      clearLog(`Iniciando lote "${folderName}" (${files.length} archivos)...`);
+      clearLog(`Iniciando lote "${folderName}" (${files.length} archivos · fecha ${stampPct.toFixed(1)}%)...`);
 
       const zip = new SimpleZip();
       const canvas = document.createElement("canvas");
@@ -535,7 +643,7 @@
               const stampText = addStamp ? await extractDateStamp(file) : null;
 
               source.draw(ctx);
-              if (stampText) drawRetroTimestamp(ctx, canvas.width, canvas.height, stampText);
+              if (stampText) drawDigicamTimestamp(ctx, canvas.width, canvas.height, stampText, stampPct);
               const noFilterBytes = await canvasToJpegBytes(canvas, 0.95);
               zip.addFile(`${folderName}/no filter/${baseName}.jpg`, noFilterBytes);
 
@@ -543,7 +651,7 @@
               const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
               applyHaldClut(frame, haldData);
               ctx.putImageData(frame, 0, 0);
-              if (stampText) drawRetroTimestamp(ctx, canvas.width, canvas.height, stampText);
+              if (stampText) drawDigicamTimestamp(ctx, canvas.width, canvas.height, stampText, stampPct);
               const filterBytes = await canvasToJpegBytes(canvas, 0.95);
               zip.addFile(`${folderName}/filter/${baseName}.jpg`, filterBytes);
             } finally {
@@ -580,6 +688,7 @@
         lutInput.disabled = false;
         filesInput.disabled = false;
         folderInput.disabled = false;
+        updateStampPreview();
         updateReadyState();
       }
     });
